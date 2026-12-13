@@ -16,6 +16,9 @@
 - `/retireravertissement utilisateur:<membre> avertissement:<id>` : retire un avertissement précis affiché dans le casier de modération.
 - `/expulsion utilisateur:<membre> raison:<raison>` : expulse l’utilisateur de tous les serveurs où le bot est présent.
 
+###
+
+Bot multimodale de modération, d'utilité et de wave pour une closed community. Ui3349 sur discord, développe seul et maintiens le bot. Plusieurs bugs sont connus, mais ils sont difficiles à fix et prennent du temps. 
 
 ### Présentation des messages
 
@@ -68,11 +71,7 @@ npm start
 Le bot initialise automatiquement les tables MySQL `roblox_discord_links`, `roblox_pending_links`, `roblox_processed_death_events`, `strikes` et `moderation_cases`.
 Il supporte également l'arrêt gracieux (*graceful shutdown*) sur signaux `SIGINT` et `SIGTERM`.
 
-### Configuration Roblox
 
-1. Crée un secret Roblox Creator Hub nommé exactement comme `secretName` dans `PermadeathBotClient.Initiate`, par exemple `PERMADEATH_BOT_API_KEY`.
-2. Donne à `ROBLOX_EVENT_SECRET` (ou `PERMADEATH_BOT_API_KEY`) la même valeur exacte côté bot. N’ajoute pas `Bearer` dans la valeur du secret : le module Roblox ajoute ce préfixe à l’en-tête HTTP.
-3. Configure `url` dans le module Roblox avec l’URL HTTPS stable du relais, suivie de `/v1/roblox/permadeath-death`.
 4. Sur Railway, déploie uniquement un proxy Bun/Worker qui écoute `process.env.PORT` et transfère vers `http://93.119.104.200:8108`; il doit recopier l’en-tête `Authorization`.
 5. Vérifie que les requêtes HTTP sont autorisées dans Roblox Studio/Game Settings et que le jeu a été publié après la création du secret.
 
