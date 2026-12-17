@@ -64,6 +64,7 @@ export const robloxVerificationCommands = [
 const robloxCache = new Map();
 const profileCache = new Map();
 const nicknameChecksInProgress = new Set();
+const verificationChecksInProgress = new Set();
 
 async function robloxJson(url, options = {}) {
   let response;
@@ -107,17 +108,24 @@ async function findRobloxUser(username) {
   return value;
 }
 
-async function getRobloxProfile(userId) {
+export async function getRobloxProfile(userId, { forceRefresh = false } = {}) {
   const cached = profileCache.get(userId);
-  if (cached && cached.expires > Date.now()) return cached.value;
+  if (!forceRefresh && cached && cached.expires > Date.now()) {
+    console.info('[RobloxVerification] Roblox profile retrieved from cache.');
+    return cached.value;
+  }
 
-  const user = await robloxJson(`https://users.roblox.com/v1/users/${userId}`);
+  console.info('[RobloxVerification] Retrieving fresh Roblox profile.');
+  const user = await robloxJson(`https://users.roblox.com/v1/users/${userId}`, {
+    cache: 'no-store',
+    headers: { 'cache-control': 'no-cache' },
+  });
   if (!user?.id || !user.name) throw new Error('Ce compte Roblox est introuvable.');
 
   const value = {
     id: user.id,
     username: user.name,
-    description: user.description || '',
+    description: typeof user.description === 'string' ? user.description : '',
     createdAt: user.created ? new Date(user.created) : null,
   };
   profileCache.set(userId, { value, expires: Date.now() + CACHE_TTL });
@@ -572,15 +580,25 @@ export async function createRobloxVerificationIntegration({
   }
 
   async function verificationCheck(interaction) {
-    await interaction.deferReply({ ephemeral: true });
-    if (!pool) {
-      await interaction.editReply('La base de données est temporairement indisponible.');
+    const discordUserId = interaction.user.id;
+    if (verificationChecksInProgress.has(discordUserId)) {
+      await interaction.reply(createV2EphemeralError(
+        'Une vérification est déjà en cours. Attends sa fin avant de réessayer.',
+        'Vérification en cours',
+      ));
       return;
     }
+
+    verificationChecksInProgress.add(discordUserId);
     try {
+      await interaction.deferReply({ ephemeral: true });
+      if (!pool) {
+        await interaction.editReply('La base de données est temporairement indisponible.');
+        return;
+      }
       const [rows] = await pool.execute(
         'SELECT roblox_user_id, verification_code, expires_at, expires_at <= UTC_TIMESTAMP() AS expired FROM roblox_pending_links WHERE discord_user_id = ? LIMIT 1',
-        [interaction.user.id],
+        [discordUserId],
       );
       const pending = rows[0];
       if (!pending) {
@@ -588,12 +606,30 @@ export async function createRobloxVerificationIntegration({
         return;
       }
       if (Number(pending.expired) === 1 || pending.expired === true) {
-        await pool.execute('DELETE FROM roblox_pending_links WHERE discord_user_id = ?', [interaction.user.id]);
+        await pool.execute(
+          'DELETE FROM roblox_pending_links WHERE discord_user_id = ? AND expires_at <= UTC_TIMESTAMP()',
+          [discordUserId],
+        );
         await interaction.editReply('Le code a expiré.');
         return;
       }
-      const profile = await getRobloxProfile(pending.roblox_user_id);
+
+      let profile;
+      try {
+        // A prior failed click (or a /who-is lookup) may have cached the bio
+        // before the player added the code. Verification must never use it.
+        profile = await getRobloxProfile(pending.roblox_user_id, { forceRefresh: true });
+      } catch (error) {
+        console.error('[RobloxVerification] Fresh Roblox profile request failed:', error.message);
+        await interaction.editReply('Impossible de récupérer ta bio Roblox pour le moment. Réessaie dans quelques instants.');
+        return;
+      }
+
+      if (!profile.description) {
+        console.info('[RobloxVerification] Roblox profile description is empty or missing.');
+      }
       if (!profile.description.includes(pending.verification_code)) {
+        console.info('[RobloxVerification] Verification code was not found in the fresh Roblox profile.');
         await interaction.editReply('Le code n’est pas présent dans ta bio Roblox.');
         return;
       }
@@ -601,6 +637,33 @@ export async function createRobloxVerificationIntegration({
       const connection = await pool.getConnection();
       try {
         await connection.beginTransaction();
+        const [lockedRows] = await connection.execute(
+          'SELECT roblox_user_id, verification_code, expires_at, expires_at <= UTC_TIMESTAMP() AS expired FROM roblox_pending_links WHERE discord_user_id = ? LIMIT 1 FOR UPDATE',
+          [discordUserId],
+        );
+        const lockedPending = lockedRows[0];
+        if (!lockedPending) {
+          await connection.rollback();
+          await interaction.editReply('Aucune demande active.');
+          return;
+        }
+        if (Number(lockedPending.expired) === 1 || lockedPending.expired === true) {
+          await connection.execute(
+            'DELETE FROM roblox_pending_links WHERE discord_user_id = ? AND expires_at <= UTC_TIMESTAMP()',
+            [discordUserId],
+          );
+          await connection.commit();
+          await interaction.editReply('Le code a expiré.');
+          return;
+        }
+        if (
+          String(lockedPending.roblox_user_id) !== String(pending.roblox_user_id)
+          || lockedPending.verification_code !== pending.verification_code
+        ) {
+          await connection.rollback();
+          await interaction.editReply('La demande a été mise à jour. Utilise le dernier code reçu.');
+          return;
+        }
         const [conflict] = await connection.execute(
           'SELECT discord_user_id FROM roblox_discord_links WHERE roblox_user_id = ? FOR UPDATE',
           [pending.roblox_user_id],
@@ -610,12 +673,12 @@ export async function createRobloxVerificationIntegration({
           await interaction.editReply('Ce compte est déjà lié.');
           return;
         }
-        await connection.execute('DELETE FROM roblox_discord_links WHERE discord_user_id = ?', [interaction.user.id]);
+        await connection.execute('DELETE FROM roblox_discord_links WHERE discord_user_id = ?', [discordUserId]);
         await connection.execute(
           'INSERT INTO roblox_discord_links (discord_user_id, roblox_user_id, roblox_username, verification_rank, verified_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())',
-          [interaction.user.id, pending.roblox_user_id, profile.username, Math.floor(Date.now() / 1000)],
+          [discordUserId, pending.roblox_user_id, profile.username, Math.floor(Date.now() / 1000)],
         );
-        await connection.execute('DELETE FROM roblox_pending_links WHERE discord_user_id = ?', [interaction.user.id]);
+        await connection.execute('DELETE FROM roblox_pending_links WHERE discord_user_id = ?', [discordUserId]);
         await connection.commit();
       } catch (error) {
         await connection.rollback();
@@ -626,7 +689,7 @@ export async function createRobloxVerificationIntegration({
 
       // The site reads its own copy, so the link has to be mirrored once the
       // bot's own transaction is committed.
-      await mirrorRobloxLink(interaction.user.id, { pool });
+      await mirrorRobloxLink(discordUserId, { pool });
 
       let nicknameFailed = false;
       if (interaction.member) {
@@ -655,9 +718,12 @@ export async function createRobloxVerificationIntegration({
         description: `**${profile.username}** est associé à ton compte Discord.`,
         sections,
       }));
+      console.info('[RobloxVerification] Roblox verification succeeded.');
     } catch (error) {
       console.error('[RobloxVerification] Unable to verify account:', error.message);
       await interaction.editReply('Impossible de vérifier la liaison.');
+    } finally {
+      verificationChecksInProgress.delete(discordUserId);
     }
   }
 
