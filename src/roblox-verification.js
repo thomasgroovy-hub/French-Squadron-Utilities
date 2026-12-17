@@ -29,6 +29,12 @@ const VERIFIED_ROLE_ID = '1534186084097851474';
 const WHO_IS_CASEFILE_PREFIX = 'roblox_who_is_casefile:';
 const CACHE_TTL = 5 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const OPEN_CLOUD_USERS_URL = 'https://apis.roblox.com/cloud/v2/users';
+const DEFAULT_ROBLOX_RETRIES = 2;
+const DEFAULT_ROBLOX_RETRY_DELAY_MS = 500;
+const MAX_ROBLOX_RETRY_DELAY_MS = 5000;
+const CODE_NOT_FOUND_MESSAGE = 'Le code n’est pas présent dans ta bio Roblox.';
+const BIO_UNREADABLE_MESSAGE = 'Impossible de lire ta bio Roblox pour le moment. Vérifie que ton code y est bien présent et que la visibilité de ta bio autorise les applications tierces à la consulter, puis réessaie.';
 
 export const robloxVerificationCommands = [
   new SlashCommandBuilder()
@@ -66,24 +72,97 @@ const profileCache = new Map();
 const nicknameChecksInProgress = new Set();
 const verificationChecksInProgress = new Set();
 
-async function robloxJson(url, options = {}) {
-  let response;
-  try {
-    response = await fetch(url, {
-      ...options,
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch {
-    throw new Error('Roblox est inaccessible.');
+export class RobloxApiError extends Error {
+  constructor(kind, message, { status = null, retryAfterMs = null } = {}) {
+    super(message);
+    this.name = 'RobloxApiError';
+    this.kind = kind;
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
-  if (response.status === 404) throw new Error('Compte Roblox introuvable.');
-  if (response.status === 429) throw new Error('Roblox limite temporairement les requêtes.');
-  if (!response.ok) throw new Error(`Roblox a répondu HTTP ${response.status}.`);
-  try {
-    return await response.json();
-  } catch {
-    throw new Error('Roblox a envoyé une réponse invalide.');
+}
+
+function getOpenCloudApiKey() {
+  const apiKey = process.env.ROBLOX_OPEN_CLOUD_API_KEY?.trim();
+  if (!apiKey) {
+    throw new RobloxApiError('not_configured', 'ROBLOX_OPEN_CLOUD_API_KEY is not configured.');
   }
+  return apiKey;
+}
+
+function getHeaderValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
+  return entry ? entry[1] : null;
+}
+
+function parseRetryAfterMs(value) {
+  if (value == null) return null;
+  const trimmed = String(value).trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const delay = Number(trimmed) * 1000;
+    return Number.isFinite(delay) ? Math.max(0, Math.ceil(delay)) : null;
+  }
+  const timestamp = Date.parse(trimmed);
+  return Number.isNaN(timestamp) ? null : Math.max(0, timestamp - Date.now());
+}
+
+function sleep(ms) {
+  return ms > 0 ? new Promise((resolve) => { setTimeout(resolve, ms); }) : Promise.resolve();
+}
+
+async function robloxJson(url, options = {}, {
+  maxRetries = DEFAULT_ROBLOX_RETRIES,
+  retryDelayMs = DEFAULT_ROBLOX_RETRY_DELAY_MS,
+} = {}) {
+  const retries = Math.max(0, Math.floor(Number(maxRetries) || 0));
+  const baseDelay = Math.max(0, Number(retryDelayMs) || 0);
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      throw new RobloxApiError('network', 'Roblox est inaccessible.');
+    }
+
+    const status = response.status;
+    if (status >= 200 && status < 300) {
+      try {
+        return await response.json();
+      } catch {
+        throw new RobloxApiError('invalid_response', 'Roblox a envoyé une réponse invalide.');
+      }
+    }
+
+    const retryAfterMs = parseRetryAfterMs(getHeaderValue(response.headers, 'retry-after'));
+    if (status === 429 || status >= 500) {
+      if (attempt < retries) {
+        const delay = retryAfterMs !== null
+          ? retryAfterMs
+          : baseDelay * 2 ** attempt;
+        await sleep(Math.min(MAX_ROBLOX_RETRY_DELAY_MS, delay));
+        continue;
+      }
+      if (status === 429) {
+        throw new RobloxApiError('rate_limited', 'Roblox limite temporairement les requêtes.', {
+          status,
+          retryAfterMs,
+        });
+      }
+      throw new RobloxApiError('server', `Roblox a répondu HTTP ${status}.`, { status });
+    }
+
+    if (status === 401) throw new RobloxApiError('auth', 'La clé API Roblox a été refusée.', { status });
+    if (status === 403) throw new RobloxApiError('forbidden', 'Accès à l’API Roblox refusé.', { status });
+    if (status === 404) throw new RobloxApiError('not_found', 'Compte Roblox introuvable.', { status });
+    throw new RobloxApiError('http', `Roblox a répondu HTTP ${status}.`, { status });
+  }
+  throw new RobloxApiError('http', 'Roblox n’a pas pu traiter la requête.');
 }
 
 async function findRobloxUser(username) {
@@ -108,28 +187,78 @@ async function findRobloxUser(username) {
   return value;
 }
 
-export async function getRobloxProfile(userId, { forceRefresh = false } = {}) {
-  const cached = profileCache.get(userId);
+export async function getRobloxProfile(userId, { forceRefresh = false, requestOptions = {} } = {}) {
+  const normalizedId = String(userId ?? '').trim();
+  if (!/^[1-9]\d{0,19}$/.test(normalizedId)) {
+    throw new RobloxApiError('invalid_user_id', 'Identifiant Roblox invalide.');
+  }
+
+  const cached = profileCache.get(normalizedId);
   if (!forceRefresh && cached && cached.expires > Date.now()) {
     console.info('[RobloxVerification] Roblox profile retrieved from cache.');
     return cached.value;
   }
 
   console.info('[RobloxVerification] Retrieving fresh Roblox profile.');
-  const user = await robloxJson(`https://users.roblox.com/v1/users/${userId}`, {
+  const apiKey = getOpenCloudApiKey();
+  const user = await robloxJson(`${OPEN_CLOUD_USERS_URL}/${normalizedId}`, {
     cache: 'no-store',
-    headers: { 'cache-control': 'no-cache' },
-  });
-  if (!user?.id || !user.name) throw new Error('Ce compte Roblox est introuvable.');
+    headers: {
+      accept: 'application/json',
+      'cache-control': 'no-cache',
+      'x-api-key': apiKey,
+    },
+  }, requestOptions);
+
+  if (!user || typeof user !== 'object' || Array.isArray(user)) {
+    throw new RobloxApiError('invalid_response', 'Roblox a envoyé une réponse de profil invalide.');
+  }
+  const responseId = typeof user.id === 'string' || typeof user.id === 'number' ? String(user.id) : '';
+  const username = typeof user.name === 'string' ? user.name.trim() : '';
+  if (responseId !== normalizedId || !username) {
+    throw new RobloxApiError('invalid_response', 'Roblox a envoyé une réponse de profil invalide.');
+  }
+
+  let createdAt = null;
+  if (typeof user.createTime === 'string') {
+    const parsed = new Date(user.createTime);
+    if (!Number.isNaN(parsed.getTime())) createdAt = parsed;
+  }
 
   const value = {
-    id: user.id,
-    username: user.name,
-    description: typeof user.description === 'string' ? user.description : '',
-    createdAt: user.created ? new Date(user.created) : null,
+    id: normalizedId,
+    username,
+    about: typeof user.about === 'string' ? user.about : null,
+    createdAt,
   };
-  profileCache.set(userId, { value, expires: Date.now() + CACHE_TTL });
+  profileCache.set(normalizedId, { value, expires: Date.now() + CACHE_TTL });
   return value;
+}
+
+function verificationErrorMessage(error) {
+  const kind = error instanceof RobloxApiError ? error.kind : null;
+  switch (kind) {
+    case 'not_configured':
+      return 'La vérification Roblox est indisponible : la configuration Open Cloud du bot est incomplète. Préviens un administrateur.';
+    case 'auth':
+      return 'La clé API Open Cloud du bot est refusée par Roblox. Préviens un administrateur.';
+    case 'forbidden':
+      return 'Roblox refuse au bot l’accès aux profils. Préviens un administrateur.';
+    case 'not_found':
+      return 'Ce compte Roblox est introuvable. Recrée une demande de vérification.';
+    case 'rate_limited':
+      return 'Roblox limite temporairement les requêtes. Réessaie dans quelques instants.';
+    case 'invalid_user_id':
+      return 'L’identifiant Roblox enregistré est invalide. Recrée une demande de vérification.';
+    case 'network':
+    case 'server':
+    case 'http':
+      return 'Roblox est temporairement indisponible. Réessaie dans quelques instants.';
+    case 'invalid_response':
+      return 'Roblox a renvoyé une réponse invalide. Réessaie dans quelques instants.';
+    default:
+      return 'Impossible de récupérer ta bio Roblox pour le moment. Réessaie dans quelques instants.';
+  }
 }
 
 function makeCode() {
@@ -151,7 +280,12 @@ export async function createRobloxVerificationIntegration({
   client,
   guildId,
   pool = createDatabasePool(),
+  robloxRequestOptions = {},
 }) {
+  if (!process.env.ROBLOX_OPEN_CLOUD_API_KEY?.trim()) {
+    console.warn('[RobloxVerification] ROBLOX_OPEN_CLOUD_API_KEY is missing; Roblox bio verification is unavailable until it is configured.');
+  }
+
   async function ensureTables() {
     if (!pool) return;
     await pool.execute(`
@@ -618,19 +752,24 @@ export async function createRobloxVerificationIntegration({
       try {
         // A prior failed click (or a /who-is lookup) may have cached the bio
         // before the player added the code. Verification must never use it.
-        profile = await getRobloxProfile(pending.roblox_user_id, { forceRefresh: true });
+        profile = await getRobloxProfile(pending.roblox_user_id, {
+          forceRefresh: true,
+          requestOptions: robloxRequestOptions,
+        });
       } catch (error) {
         console.error('[RobloxVerification] Fresh Roblox profile request failed:', error.message);
-        await interaction.editReply('Impossible de récupérer ta bio Roblox pour le moment. Réessaie dans quelques instants.');
+        await interaction.editReply(verificationErrorMessage(error));
         return;
       }
 
-      if (!profile.description) {
-        console.info('[RobloxVerification] Roblox profile description is empty or missing.');
+      if (typeof profile.about !== 'string' || !profile.about.trim()) {
+        console.info('[RobloxVerification] Roblox profile bio is missing or empty.');
+        await interaction.editReply(BIO_UNREADABLE_MESSAGE);
+        return;
       }
-      if (!profile.description.includes(pending.verification_code)) {
+      if (!profile.about.includes(pending.verification_code)) {
         console.info('[RobloxVerification] Verification code was not found in the fresh Roblox profile.');
-        await interaction.editReply('Le code n’est pas présent dans ta bio Roblox.');
+        await interaction.editReply(CODE_NOT_FOUND_MESSAGE);
         return;
       }
 

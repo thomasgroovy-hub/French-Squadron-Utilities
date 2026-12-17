@@ -20,6 +20,16 @@
 
 Les messages structurés utilisent les Discord Components V2 (`ContainerBuilder`, `TextDisplayBuilder`, `SectionBuilder` et `SeparatorBuilder`) avec un accent sombre cohérent. Les séparations sont natives Discord et les titres n’utilisent plus de préfixe décoratif.
 
+## Vérification Roblox (Open Cloud)
+
+La bio Roblox est lue via l’API officielle Open Cloud (`GET https://apis.roblox.com/cloud/v2/users/{id}`) avec une clé API envoyée dans l’en-tête `x-api-key`. Les membres n’ont pas besoin de se connecter via OAuth et le bot n’utilise aucun cookie Roblox.
+
+1. Dans le Creator Dashboard Roblox, ouvre **Open Cloud → API Keys** et crée une clé avec l’API **Users** activée.
+2. Aucun scope supplémentaire n’est nécessaire pour les champs publics utilisés (`about`, `name`, `id`, `createTime`) ; `user.advanced:read` et `user.social:read` ne sont pas requis.
+3. Renseigne la clé dans `ROBLOX_OPEN_CLOUD_API_KEY` (variable d’environnement ou `.env`). Ne la commit jamais et ne l’expose pas côté client.
+
+Si la clé est absente ou refusée, la vérification affiche un message de configuration aux membres et l’administrateur doit corriger la clé. Le champ `about` est absent lorsque la bio est vide ou n’est pas accessible via l’API : le bot l’indique explicitement et demande de vérifier le code et la visibilité de la bio, sans accuser à tort le membre d’avoir un code absent. `/who-is` utilise la même clé pour les informations de profil.
+
 ## Permissions
 
 Les permissions sont vérifiées sur la guilde de modération `1487258655840669807`. L'utilisateur doit posséder **exactement** le rôle requis (aucun héritage automatique de rôle supérieur) :
@@ -58,6 +68,7 @@ Le bot a besoin de l'intent `GuildVoiceStates` (déjà déclaré) et doit avoir 
 
 - `DISCORD_TOKEN` : token du bot Discord (obligatoire).
 - `DISCORD_APPLICATION_ID` : ID de l'application Discord (obligatoire).
+- `ROBLOX_OPEN_CLOUD_API_KEY` : clé API Open Cloud avec l’API **Users** activée, utilisée pour lire les profils et bios Roblox (vérification et `/who-is`).
 - `MYSQL_HOST` : hôte MySQL (obligatoire).
 - `MYSQL_PORT` : port MySQL (`3306` par défaut).
 - `MYSQL_USER` : utilisateur MySQL (obligatoire).
