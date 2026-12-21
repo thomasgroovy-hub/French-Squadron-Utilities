@@ -13,7 +13,7 @@ import {
 /**
  * Accent unique du bot, réutilisé par tous les embeds afin de garder une
  * identité visuelle cohérente entre les messages du bot et le portail web
- * (French-Squadron-Web/src/services/embeds.js doit rester synchronisé).
+ * (Zone-66-Web/src/services/embeds.js doit rester synchronisé).
  */
 export const BOT_ACCENT_COLOR = 0x475569;
 

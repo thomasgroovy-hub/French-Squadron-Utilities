@@ -76,6 +76,7 @@ const moderationIntegration = createModerationIntegration({
   client,
   pool: databasePool,
 });
+moderationIntegration.start();
 
 // Dynamically reflects the humans hanging out in the trigger voice channel
 // on the bot's own profile status.
@@ -351,6 +352,7 @@ async function shutdown(signal) {
   );
 
   strikeEventRelay.stop();
+  moderationIntegration.stop();
   voiceActivityIntegration.stop();
   client.destroy();
 

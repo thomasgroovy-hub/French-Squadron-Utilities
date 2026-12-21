@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { MAX_MUTE_DURATION_MS, parseTimeoutDuration } from '../src/moderation.js';
 
 const indexSource = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 const moderationSource = await readFile(new URL('../src/moderation.js', import.meta.url), 'utf8');
@@ -56,4 +57,18 @@ test('every moderation case records the server where it was issued', () => {
   assert.match(moderationSource, /'exclusion', interaction, reason/);
   assert.match(moderationSource, /'bannissement', interaction, reason/);
   assert.match(moderationSource, /'expulsion', interaction, reason/);
+});
+
+test('mute durations accept up to one year and reject anything longer', () => {
+  assert.equal(MAX_MUTE_DURATION_MS, 365 * 24 * 60 * 60 * 1000);
+  assert.equal(parseTimeoutDuration('365d').milliseconds, MAX_MUTE_DURATION_MS);
+  assert.equal(parseTimeoutDuration('28d').milliseconds, 28 * 24 * 60 * 60 * 1000);
+  assert.equal(parseTimeoutDuration('366d'), null);
+});
+
+test('long exclusions are persisted and renewed past Discord 28-day cap', () => {
+  assert.ok(moderationSource.includes('CREATE TABLE IF NOT EXISTS ${MUTE_TABLE}'));
+  assert.ok(moderationSource.includes('const isLongMute = duration.milliseconds > DISCORD_TIMEOUT_SAFE_MS'));
+  assert.ok(moderationSource.includes('async function renewLongTimeouts'));
+  assert.ok(moderationSource.includes('maximum 365 jours / 1 an'));
 });

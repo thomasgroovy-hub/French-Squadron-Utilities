@@ -15,7 +15,14 @@ const UNLINK_ROLE_ID = '1487276505712033883';
 const STRIKE_TABLE = 'strikes';
 const CASE_TABLE = 'moderation_cases';
 const BAN_TABLE = 'moderation_bans';
-const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
+const MUTE_TABLE = 'moderation_timeouts';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DISCORD_TIMEOUT_LIMIT_MS = 28 * DAY_MS;
+// Discord rejects a 28-day timeout at the boundary; keep one minute of margin.
+const DISCORD_TIMEOUT_SAFE_MS = DISCORD_TIMEOUT_LIMIT_MS - 60_000;
+const MUTE_RENEW_MARGIN_MS = 5 * 60_000;
+const MUTE_RENEW_INTERVAL_MS = 60_000;
+export const MAX_MUTE_DURATION_MS = 365 * DAY_MS;
 
 export const moderationCommands = [
   new SlashCommandBuilder()
@@ -30,7 +37,7 @@ export const moderationCommands = [
     .addStringOption((option) => option.setName('raison').setDescription('Raison de l’exclusion').setRequired(true).setMaxLength(1000))
     .addStringOption((option) => option
       .setName('duree')
-      .setDescription('Durée : 30m, 1h ou 2d (maximum 28 jours)')
+      .setDescription('Durée : 30m, 1h ou 2d (maximum 365 jours / 1 an)')
       .setRequired(true)
       .setMaxLength(10)),
   new SlashCommandBuilder()
@@ -91,14 +98,14 @@ async function safeEditReply(interaction, payload) {
   }
 }
 
-function parseTimeoutDuration(value) {
+export function parseTimeoutDuration(value) {
   const match = value.trim().toLowerCase().match(/^(\d+)([mhd])$/);
   if (!match) return null;
 
   const amount = Number(match[1]);
-  const multipliers = { m: 60_000, h: 60 * 60_000, d: 24 * 60 * 60_000 };
+  const multipliers = { m: 60_000, h: 60 * 60_000, d: DAY_MS };
   const milliseconds = amount * multipliers[match[2]];
-  if (!Number.isSafeInteger(milliseconds) || milliseconds < 60_000 || milliseconds > MAX_TIMEOUT_MS) return null;
+  if (!Number.isSafeInteger(milliseconds) || milliseconds < 60_000 || milliseconds > MAX_MUTE_DURATION_MS) return null;
 
   return { milliseconds, label: `${amount}${match[2]}` };
 }
@@ -215,6 +222,18 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
             PRIMARY KEY (discord_id, guild_id)
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         `);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS ${MUTE_TABLE} (
+            discord_id VARCHAR(20) NOT NULL,
+            guild_id VARCHAR(20) NOT NULL,
+            expires_at BIGINT NOT NULL,
+            raison VARCHAR(1000) NOT NULL,
+            moderator_discord_id VARCHAR(20) NOT NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (discord_id, guild_id),
+            INDEX moderation_timeouts_expires_at_idx (expires_at)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
         strikeGuildColumnsReady = await ensureGuildColumns(STRIKE_TABLE, 'strikes_guild_id_idx');
         caseGuildColumnsReady = await ensureGuildColumns(CASE_TABLE, 'moderation_cases_guild_id_idx');
         databaseReady = true;
@@ -297,6 +316,104 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
     return parts.join(', ');
   }
 
+  async function readMuteRows(discordId, { onlyActive = false } = {}) {
+    if (!pool) return [];
+    try {
+      const sql = onlyActive
+        ? `SELECT guild_id, expires_at, raison FROM ${MUTE_TABLE} WHERE discord_id = ? AND expires_at > ?`
+        : `SELECT guild_id, expires_at, raison FROM ${MUTE_TABLE} WHERE discord_id = ?`;
+      const params = onlyActive ? [discordId, Date.now()] : [discordId];
+      const [rows] = await pool.execute(sql, params);
+      return rows || [];
+    } catch (error) {
+      console.warn('[Moderation] Unable to read stored exclusions:', error.message);
+      return [];
+    }
+  }
+
+  async function storeMuteRows(discordId, guildIds, expiresAt, reason, moderatorId) {
+    if (!pool || !guildIds.length) return;
+    const safeReason = String(reason).slice(0, 1000);
+    await Promise.all(guildIds.map((guildId) => pool.execute(
+      `INSERT INTO ${MUTE_TABLE} (discord_id, guild_id, expires_at, raison, moderator_discord_id)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at), raison = VALUES(raison),
+         moderator_discord_id = VALUES(moderator_discord_id)`,
+      [discordId, guildId, expiresAt, safeReason, moderatorId],
+    )));
+  }
+
+  async function clearMuteRows(discordId) {
+    if (!pool) return;
+    try {
+      await pool.execute(`DELETE FROM ${MUTE_TABLE} WHERE discord_id = ?`, [discordId]);
+    } catch (error) {
+      console.warn('[Moderation] Unable to clear stored exclusions:', error.message);
+    }
+  }
+
+  async function renewLongTimeouts() {
+    if (!pool || !(databaseReady || await initializeDatabase())) return;
+    const now = Date.now();
+    try {
+      const [expired] = await pool.execute(
+        `SELECT discord_id, guild_id FROM ${MUTE_TABLE} WHERE expires_at <= ?`,
+        [now],
+      );
+      for (const row of expired) {
+        const guild = client.guilds.cache.get(row.guild_id);
+        const member = guild ? await guild.members.fetch(row.discord_id).catch(() => null) : null;
+        if (!member || member.communicationDisabledUntilTimestamp <= now) continue;
+        try {
+          await member.timeout(null, 'Fin de l’exclusion temporaire');
+        } catch (error) {
+          console.error(`[Moderation] Unable to end expired exclusion in ${guild.name} (${guild.id}):`, error.message);
+        }
+      }
+      if (expired.length) {
+        await pool.execute(`DELETE FROM ${MUTE_TABLE} WHERE expires_at <= ?`, [now]);
+      }
+
+      const [renewals] = await pool.execute(
+        `SELECT discord_id, guild_id, expires_at, raison FROM ${MUTE_TABLE}
+         WHERE expires_at > ? AND expires_at <= ?`,
+        [now, now + DISCORD_TIMEOUT_SAFE_MS - MUTE_RENEW_MARGIN_MS],
+      );
+      for (const row of renewals) {
+        const remaining = Number(row.expires_at) - Date.now();
+        if (remaining <= 0) continue;
+        const guild = client.guilds.cache.get(row.guild_id);
+        const member = guild ? await guild.members.fetch(row.discord_id).catch(() => null) : null;
+        if (!member) continue;
+        try {
+          await member.timeout(
+            Math.min(remaining, DISCORD_TIMEOUT_SAFE_MS),
+            `Renouvellement de l’exclusion : ${row.raison}`.slice(0, 1000),
+          );
+        } catch (error) {
+          console.error(`[Moderation] Unable to renew exclusion in ${guild.name} (${guild.id}):`, error.message);
+        }
+      }
+    } catch (error) {
+      console.warn('[Moderation] Exclusion renewal pass failed:', error.message);
+    }
+  }
+
+  let renewalTimer = null;
+
+  function start() {
+    if (!pool || renewalTimer) return;
+    void initializeDatabase().then(renewLongTimeouts);
+    renewalTimer = setInterval(() => { void renewLongTimeouts(); }, MUTE_RENEW_INTERVAL_MS);
+    renewalTimer.unref();
+  }
+
+  function stop() {
+    if (!renewalTimer) return;
+    clearInterval(renewalTimer);
+    renewalTimer = null;
+  }
+
   async function handleStrike(interaction) {
     if (!(await ensureModerationAccess(interaction))) return;
     await interaction.deferReply();
@@ -355,36 +472,60 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
     if (!duration) {
       await safeEditReply(interaction, createV2Message({
         title: 'Durée invalide',
-        description: 'Utilise un nombre suivi de `m`, `h` ou `d`, par exemple `30m`, `1h` ou `2d` (maximum 28 jours).',
+        description: 'Utilise un nombre suivi de `m`, `h` ou `d`, par exemple `30m`, `1h` ou `2d` (maximum 365 jours / 1 an).',
       }));
       return;
     }
-    const activeTimeouts = [];
+    const activeUntil = [];
     for (const guild of client.guilds.cache.values()) {
       const member = await guild.members.fetch(target.id).catch(() => null);
       if (member?.communicationDisabledUntilTimestamp > Date.now()) {
-        activeTimeouts.push(member.communicationDisabledUntilTimestamp);
+        activeUntil.push(member.communicationDisabledUntilTimestamp);
       }
     }
-    if (activeTimeouts.length) {
+    for (const row of await readMuteRows(target.id, { onlyActive: true })) {
+      activeUntil.push(Number(row.expires_at));
+    }
+    if (activeUntil.length) {
       await safeEditReply(interaction, createV2Message({
         title: 'Utilisateur déjà exclu',
-        description: `Cet utilisateur est déjà exclu ! Temps restant de sanction : ${formatRemainingTimeout(Math.max(...activeTimeouts))}`,
+        description: `Cet utilisateur est déjà exclu ! Temps restant de sanction : ${formatRemainingTimeout(Math.max(...activeUntil))}`,
       }));
       return;
     }
+    const isLongMute = duration.milliseconds > DISCORD_TIMEOUT_SAFE_MS;
+    const appliedDuration = isLongMute ? DISCORD_TIMEOUT_SAFE_MS : duration.milliseconds;
+    const mutedGuildIds = [];
     let succeeded = 0;
     let failed = 0;
     for (const guild of client.guilds.cache.values()) {
       try {
         const member = await guild.members.fetch(target.id).catch(() => null);
         if (!member) continue;
-        await member.timeout(duration.milliseconds, reason);
+        // Discord caps a single timeout at 28 days. Longer exclusions are
+        // stored and renewed automatically until their real expiry date.
+        await member.timeout(appliedDuration, reason);
+        mutedGuildIds.push(guild.id);
         succeeded += 1;
       } catch (error) {
         failed += 1;
         console.error(`[Moderation] Timeout failed in ${guild.name} (${guild.id}):`, error.message);
       }
+    }
+    if (isLongMute && succeeded > 0) {
+      try {
+        await storeMuteRows(
+          target.id,
+          mutedGuildIds,
+          Date.now() + duration.milliseconds,
+          reason,
+          interaction.user.id,
+        );
+      } catch (error) {
+        console.error('[Moderation] Unable to store the long exclusion:', error.message);
+      }
+    } else if (!isLongMute) {
+      await clearMuteRows(target.id);
     }
     if (succeeded > 0) {
       try {
@@ -473,12 +614,14 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
     await interaction.deferReply();
     const target = interaction.options.getUser('utilisateur', true);
     const reason = interaction.options.getString('raison')?.trim() || 'Retrait de l’exclusion';
+    const storedMutes = await readMuteRows(target.id, { onlyActive: true });
+    const storedGuildIds = new Set(storedMutes.map((row) => row.guild_id));
     const targetGuilds = [];
     let inspectionFailures = 0;
     for (const guild of client.guilds.cache.values()) {
       try {
         const member = await guild.members.fetch(target.id);
-        if (member.communicationDisabledUntilTimestamp > Date.now()) {
+        if (member.communicationDisabledUntilTimestamp > Date.now() || storedGuildIds.has(guild.id)) {
           targetGuilds.push({ guild, member });
         }
       } catch (error) {
@@ -511,6 +654,7 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
         console.error(`[Moderation] End exclusion failed in ${guild.name} (${guild.id}):`, error.message);
       }
     }
+    await clearMuteRows(target.id);
     await safeEditReply(interaction, createV2Message({
       title: 'Exclusion retirée',
       description: `L’exclusion de ${target} a été retirée sur ${succeeded} serveur(s).\n**Modérateur :** ${moderatorLabel(interaction)}`,
@@ -832,5 +976,5 @@ export function createModerationIntegration({ client, pool = createDatabasePool(
     return true;
   }
 
-  return { initializeDatabase, handleInteraction };
+  return { initializeDatabase, handleInteraction, start, stop };
 }

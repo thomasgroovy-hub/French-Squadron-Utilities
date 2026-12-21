@@ -5,7 +5,7 @@
 - `/who-is discord:<membre> roblox:<pseudo>` : recherche une liaison Discord ou Roblox.
 - `/unlink utilisateur:<membre>` : supprime la liaison Roblox de l’utilisateur ciblé.
 - `/avertissement utilisateur:<membre> raison:<raison>` : enregistre un avertissement, envoie un DM et crée un log.
-- `/exclusion utilisateur:<membre> raison:<raison> duree:<durée>` : applique une exclusion temporaire sur tous les serveurs où le bot est présent. Maximum : 28 jours.
+- `/exclusion utilisateur:<membre> raison:<raison> duree:<durée>` : applique une exclusion temporaire sur tous les serveurs où le bot est présent. Maximum : 1 an (365 jours). Discord plafonne un timeout à 28 jours : au-delà, le bot renouvelle automatiquement la sanction jusqu’à sa date de fin (table `moderation_timeouts`).
 - `/bannissement-global utilisateur:<membre> raison:<raison>` : envoie d'abord un DM puis bannit sur tous les serveurs où le bot est présent.
 - `/fin-exclusion utilisateur:<membre> raison:<raison>` : retire l’exclusion temporaire d’un utilisateur.
 - `/fin-bannissement utilisateur:<membre> raison:<raison>` : retire le bannissement d’un utilisateur.
@@ -98,4 +98,4 @@ Il supporte également l'arrêt gracieux (*graceful shutdown*) sur signaux `SIGI
 npm test
 ```
 
-Les tests tournent sans accès réseau ni base de données. Le portail web vit dans le dépôt `French-Squadron-Web`.
+Les tests tournent sans accès réseau ni base de données. Le portail web vit dans le dépôt `Zone-66-Web`.

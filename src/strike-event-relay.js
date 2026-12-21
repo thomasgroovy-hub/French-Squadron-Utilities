@@ -115,7 +115,7 @@ export function createStrikeEventEmbed(event, timestamp = new Date()) {
     embed.addFields({ name: 'Raison supprimée', value: event.previous_reason || '*Non renseignée*' });
   }
 
-  embed.setFooter({ text: 'Audit des sanctions — Site-66' });
+  embed.setFooter({ text: 'Audit des sanctions — Zone-66' });
   return embed;
 }
 
