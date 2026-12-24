@@ -24,6 +24,7 @@ import {
   createRobloxVerificationIntegration,
   robloxVerificationCommands,
 } from './roblox-verification.js';
+import { createAutomaticRenameHandler } from './automatic-roblox-rename.js';
 import {
   createVoiceActivityIntegration,
   voiceActivityCommands,
@@ -63,10 +64,18 @@ const client = new Client({
   ],
 });
 
+// Exécuté dans l'unique listener GuildMemberAdd de la vérification Roblox :
+// aucun doublon d'écouteur, et le réglage est lu en base à chaque arrivée.
+const automaticRenameHandler = createAutomaticRenameHandler({
+  client,
+  pool: databasePool,
+});
+
 const robloxVerificationIntegration = await createRobloxVerificationIntegration({
   client,
   guildId: '1454217001626243288',
   pool: databasePool,
+  onGuildMemberAdd: automaticRenameHandler,
 });
 
 // Keeps the companion site's copy of the Roblox links aligned with this one.

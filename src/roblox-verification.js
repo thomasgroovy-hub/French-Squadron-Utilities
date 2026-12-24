@@ -268,7 +268,7 @@ function makeCode() {
 }
 
 // Returns one of: 'renamed' | 'has_nickname' | 'not_manageable' | 'skipped_bot'
-async function syncNickname(member, robloxUsername, { overwrite = false } = {}) {
+export async function syncNickname(member, robloxUsername, { overwrite = false } = {}) {
   if (member.user.bot) return 'skipped_bot';
   if (!overwrite && member.nickname) return 'has_nickname';
   if (!member.manageable) return 'not_manageable';
@@ -281,6 +281,9 @@ export async function createRobloxVerificationIntegration({
   guildId,
   pool = createDatabasePool(),
   robloxRequestOptions = {},
+  // Optional join handler (e.g. automatic Roblox rename) executed inside the
+  // single existing GuildMemberAdd listener to avoid duplicate event listeners.
+  onGuildMemberAdd = null,
 }) {
   if (!process.env.ROBLOX_OPEN_CLOUD_API_KEY?.trim()) {
     console.warn('[RobloxVerification] ROBLOX_OPEN_CLOUD_API_KEY is missing; Roblox bio verification is unavailable until it is configured.');
@@ -1012,6 +1015,10 @@ export async function createRobloxVerificationIntegration({
 
   client.on(Events.GuildMemberAdd, async (member) => {
     try {
+      if (typeof onGuildMemberAdd === 'function') {
+        await onGuildMemberAdd(member);
+        return;
+      }
       if (member.user.bot) return;
       if (!(await isGuildEnrolled(member.guild.id))) return;
       const link = await getLinkByDiscordId(member.id);
